@@ -4,6 +4,8 @@ import crypto from 'crypto';
 import { roomTypeService } from './roomType.service';
 import { cmService } from './cm.service';
 import { logger } from '../config/logger';
+import { buildNightlyUpdates } from '../utils/inventory.util';
+import { AppError } from '../utils/AppError';
 
 const BOOKING_ID_HEX_LEN = 12; // 48 random bits (UUID's first 12 hex chars, no fixed version nibble in range)
 const MAX_BOOKING_ID_ATTEMPTS = 5;
@@ -31,6 +33,23 @@ async function lockRoomsForUpdate(
     FOR UPDATE`;
   return Object.fromEntries(rows.map(r => [r.roomCode, Array.isArray(r.rooms) ? r.rooms : []]));
 }
+
+// Applies `delta` rooms to every night in the range, based on each night's own live count.
+async function adjustCmInventory(
+  startDate: string,
+  endDate: string,
+  delta: Record<string, number>,
+  caps?: Record<string, number>
+) {
+  const inventory = await cmService.fetchInventory(startDate, endDate);
+  const updates = buildNightlyUpdates(inventory?.updates, startDate, endDate, delta, caps);
+  if (updates.length === 0) throw new Error('Channel manager returned no inventory for these dates');
+  await cmService.pushInventory(updates);
+}
+
+// Room counts as a negative delta: rooms going off sale.
+const taken = (counts: Record<string, number>) =>
+  Object.fromEntries(Object.entries(counts).map(([code, n]) => [code, -n]));
 
 export class BookingService {
 
@@ -151,19 +170,12 @@ export class BookingService {
 
     // Synchronously push updated inventory to Aiosell to prevent double booking race condition
     try {
-      const updates = [{
-        startDate: data.checkIn,
-        endDate: endDateStr,
-        rooms: Object.keys(requestedCounts).map(roomCode => ({
-          roomCode,
-          available: Math.max(0, availability[roomCode] - requestedCounts[roomCode])
-        }))
-      }];
-      await cmService.pushInventory(updates);
+      await adjustCmInventory(data.checkIn, endDateStr, taken(requestedCounts));
       logger.info({ bookingId: booking.id }, 'Channel manager inventory updated for booking');
     } catch (err) {
       logger.error({ err, bookingId: booking.id }, 'Failed to push inventory to channel manager during booking creation');
-      throw new Error(`Booking created locally, but channel manager sync failed: ${(err as any)?.message || 'Unknown error'}`);
+      // AppError so staff see this text; a generic error invites a retry and a duplicate booking.
+      throw new AppError(`Booking created locally, but channel manager sync failed: ${(err as any)?.message || 'Unknown error'}`, 502);
     }
 
     return booking;
@@ -428,23 +440,14 @@ export class BookingService {
     }
     if (Object.keys(freedCounts).length === 0) return;
 
-    const startDate = startDateStr;
+    // Checked in ahead of the booked date: nights before checkIn were never taken, so don't free them.
+    const checkInDateStr = toYMD_IST(new Date(booking.checkIn));
+    const startDate = startDateStr > checkInDateStr ? startDateStr : checkInDateStr;
     // End date is one day before checkout (checkout date itself is not a night stayed)
     const checkOutMinusOne = new Date(checkOut.getTime() - 24 * 60 * 60 * 1000);
     const endDate = toYMD_IST(checkOutMinusOne);
 
-    // ponytail: reuses the min-across-range availability pattern from createBooking;
-    // a per-date push would be exact but Aiosell inventory pushes are range upserts
-    // and the create path already accepts this approximation. Upgrade to per-date if
-    // availability varies materially within the freed window.
-    const availability = await roomTypeService.getAvailability(startDate, endDate);
-    const rooms = Object.keys(freedCounts).map(roomCode => {
-      const current = availability[roomCode] ?? 0;
-      const cap = physicalTotals[roomCode] ?? current + freedCounts[roomCode];
-      return { roomCode, available: Math.min(current + freedCounts[roomCode], cap) };
-    });
-
-    await cmService.pushInventory([{ startDate, endDate, rooms }]);
+    await adjustCmInventory(startDate, endDate, freedCounts, physicalTotals);
   }
 
   async cancelBooking(id: number) {
@@ -522,15 +525,7 @@ export class BookingService {
     }
     if (Object.keys(freedCounts).length === 0) return;
 
-    // Fetch current availability from Aiosell
-    const availability = await roomTypeService.getAvailability(startDateStr, endDateStr);
-    const rooms = Object.keys(freedCounts).map(roomCode => {
-      const current = availability[roomCode] ?? 0;
-      const cap = physicalTotals[roomCode] ?? current + freedCounts[roomCode];
-      return { roomCode, available: Math.min(current + freedCounts[roomCode], cap) };
-    });
-
-    await cmService.pushInventory([{ startDate: startDateStr, endDate: endDateStr, rooms }]);
+    await adjustCmInventory(startDateStr, endDateStr, freedCounts, physicalTotals);
   }
 
   async editBookingRooms(id: number, assignments: { roomCode: string, roomNumber: string }[]) {
@@ -615,7 +610,7 @@ export class BookingService {
     });
   }
   async extendCheckoutDate(id: number, newCheckOut: string) {
-    return prisma.$transaction(async (tx) => {
+    const { updatedBooking, startDateStr, endDateStr, requestedCounts } = await prisma.$transaction(async (tx) => {
       const booking = await tx.userRoomBooking.findUnique({
         where: { id }
       });
@@ -768,8 +763,19 @@ export class BookingService {
         }
       });
 
-      return updatedBooking;
+      return { updatedBooking, startDateStr, endDateStr, requestedCounts };
     });
+
+    // Take the extra nights off sale. After commit, so a rolled-back extension never blocks rooms.
+    try {
+      await adjustCmInventory(startDateStr, endDateStr, taken(requestedCounts));
+      logger.info({ bookingId: id }, 'Channel manager inventory updated for extended stay');
+    } catch (err) {
+      logger.error({ err, bookingId: id }, 'Failed to push inventory to channel manager during stay extension');
+      throw new AppError(`Checkout date extended, but channel manager sync failed: ${(err as any)?.message || 'Unknown error'}`, 502);
+    }
+
+    return updatedBooking;
   }
 
   async updateGuestDetails(id: number, guestName: string, guestPhone: string) {
